@@ -1,0 +1,1 @@
+{"name":"math","version":"0.2.0","private":true,"description":"Math · Fase 2: servidor autoritativo y trivia","scripts":{"start":"node server.js"},"dependencies":{"ws":"^8.18.0"},"engines":{"node":">=18"}}
