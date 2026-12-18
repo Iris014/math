@@ -6,9 +6,11 @@ const {WebSocketServer}=require('ws');
 const PORT=+process.env.PORT||3000,MAX=30,TILE=32,SA_N=5,PUB=path.join(__dirname,'public');
 const DATA=JSON.parse(fs.readFileSync(path.join(__dirname,'data','questions.json'),'utf8')).questions;
 const AXES=['num','alg','geo','est','cal'],UIS=['','sky','night','stardew','switch','ds'];
-// Ejercicios físicos de Costa Inicial (px, nivel, checkpoint al resolver). Tope por sesión: 30.
-const EX=[{x:82*TILE,level:0,sp:{x:78*TILE,y:547}},{x:122*TILE,level:1,sp:{x:118*TILE,y:355}}].slice(0,30);
-const START={x:22*TILE,y:547},rooms=new Map();
+// Mapa compartido con el cliente (public/MapManager.js): compuertas = ejercicios físicos (tope 30), zonas, calor y Soft-Gating
+const MM=require('./public/MapManager.js'),WORLD=MM.build();
+const EX=WORLD.gates.slice(0,30).map(g=>({x:g.c*TILE,y:g.y1*TILE,level:g.level,sp:g.sp}));
+const START=WORLD.spawn,rooms=new Map(),QUOTA=Math.min(MM.QUOTA,EX.length);
+const zoneOf=p=>MM.zoneAt((p.x+10)/TILE|0,(p.y+14)/TILE|0);   // zona según el centro del jugador
 
 /* ---------- Utilidades ---------- */
 const send=(ws,m)=>{if(ws.readyState===1)ws.send(JSON.stringify(m))};
@@ -43,11 +45,11 @@ function answerEx(r,p,i){
  const ok=(Date.now()-a.t0)/1000<=a.q.time+.4&&i===a.q.answer;
  if(ok){p.solved.add(a.ex);p.sp=EX[a.ex].sp;send(p.ws,{t:'res',ok:true,ex:a.ex,explain:a.q.explain,en:p.en});checkQuota(r);return}
  p.en-=a.q.energy;p.frozen=Date.now()+6000;                // fallar congela la regeneración 6 s
- const knock=p.en<=0;if(knock)p.en=45;                      // sin energía: knockback suave, nunca game over
+ const knock=p.en<=0;if(knock){p.en=45;toSafe(p)}                      // sin energía: knockback suave, nunca game over
  send(p.ws,{t:'res',ok:false,ex:a.ex,right:a.q.answer,explain:a.q.explain,en:p.en,knock,frozen:6})}
 function checkQuota(r){
  if(r.phase!=='explore'||!r.players.size)return;
- if([...r.players.values()].every(p=>p.solved.size>=EX.length)){   // cuota cumplida → se congela la exploración
+ if([...r.players.values()].every(p=>p.solved.size>=QUOTA)){   // cuota cumplida → se congela la exploración
   r.phase='freeze';bcast(r,{t:'phase',phase:'freeze'});setTimeout(()=>startSA(r),4000)}}
 
 /* ---------- Fase 2: Score Attack simultáneo ---------- */
@@ -104,14 +106,15 @@ wss.on('connection',ws=>{
     bcast(r,{t:'phase',phase:'explore',players:[...r.players.values()].map(pubP)})}break;
    case 'pos':{if(r.phase!=='explore'&&r.phase!=='freeze')break;
     const x=+m.x,y=+m.y,now=Date.now(),dt=Math.min(1,(now-me.t)/1000);
-    if(!isFinite(x)||!isFinite(y)||x<0||x>150*TILE||y<-300||y>30*TILE)break;
+    if(!isFinite(x)||!isFinite(y)||x<0||x>MM.W*TILE||y<-300||y>(MM.H+4)*TILE)break;
     if(Math.hypot(x-me.x,y-me.y)>900*dt+64){send(ws,{t:'fix',x:me.x,y:me.y});break}   // validación anti-teletransporte
     me.x=x;me.y=y;me.t=now;me.face=m.f>0?1:-1;me.gl=m.g?1:0;break}
    case 'rs':me.x=me.sp.x;me.y=me.sp.y;me.t=Date.now();send(ws,{t:'fix',x:me.x,y:me.y});break;   // reinicio: siempre al checkpoint del servidor
    case 'ask':{const i=m.ex|0,ex=EX[i];
-    if(r.phase!=='explore'||me.q||!ex||me.solved.has(i)||Math.abs(me.x-ex.x)>8*TILE)return send(ws,{t:'res',deny:1});
+    if(r.phase!=='explore'||me.q||!ex||me.solved.has(i)||Math.abs(me.x-ex.x)>8*TILE||Math.abs(me.y-ex.y)>12*TILE)return send(ws,{t:'res',deny:1});
     const q=r.deck.next(ex.level);me.q={q,ex:i,t0:Date.now(),mode:'ex'};
     me.qt=setTimeout(()=>answerEx(r,me,-1),q.time*1000+400);send(ws,pub(q,{ex:i,mode:'ex'}));break}
+   case 'jmp':if(r.phase==='explore')addEn(r,me,-(MM.DRAIN[zoneOf(me).color].jump||0));break;   // costo de salto por zona
    case 'ans':{const i=m.i|0;if(r.phase==='explore')answerEx(r,me,i);else if(r.phase==='score')answerSA(r,me,i);break}
   }});
  ws.on('close',()=>{clearInterval(iv);if(!me)return;clearTimeout(me.qt);const r=room;r.players.delete(me.id);
@@ -124,6 +127,16 @@ wss.on('connection',ws=>{
 /* ---------- Relojes del servidor: snapshots a 15 Hz y regeneración de energía ---------- */
 setInterval(()=>rooms.forEach(r=>{if(r.phase==='explore'||r.phase==='freeze')
  bcast(r,{t:'snap',p:[...r.players.values()].map(p=>[p.id,Math.round(p.x),Math.round(p.y),p.face,p.gl])})}),66);
-setInterval(()=>rooms.forEach(r=>r.players.forEach(p=>{
- if(Date.now()>p.frozen&&p.en<100){p.en=Math.min(100,p.en+2.5);send(p.ws,{t:'en',e:p.en})}})),500); // congelada tras fallar
+/* Soft-Gating térmico (autoritativo): regeneración/drenaje por zona cada 250 ms. Una isla de calor recarga y descongela;
+   sin energía → knockback a la zona verde contigua (nunca game over). */
+const toSafe=p=>{const s=zoneOf(p).safe;if(!s)return false;p.x=s[0]*TILE;p.y=s[1]*TILE-29;p.t=Date.now();send(p.ws,{t:'fix',x:p.x,y:p.y});return true};
+function addEn(r,p,d){
+ if(!d)return;const old=p.en;p.en=Math.max(0,Math.min(100,p.en+d));
+ if(p.en<=0){p.en=45;toSafe(p);send(p.ws,{t:'knock',en:45});return}
+ if(p.en!==old)send(p.ws,{t:'en',e:p.en})}
+setInterval(()=>rooms.forEach(r=>{if(r.phase!=='explore')return;r.players.forEach(p=>{
+ const d=MM.DRAIN[zoneOf(p).color],warm=MM.heatAt(p.x+10,p.y+28);let e=0;
+ if(warm&&d.heat){e=d.heat;p.frozen=0}                                        // isla de calor
+ else{if(Date.now()>p.frozen)e+=d.regen||0;e-=d.passive||0;if(p.gl)e-=d.glide||0} // congelada tras fallar: sin regeneración
+ addEn(r,p,e*.25)})}),250);
 srv.listen(PORT,()=>console.log(`Math listo → http://localhost:${PORT}  (LAN: ${lan().join(', ')||'—'})`));
